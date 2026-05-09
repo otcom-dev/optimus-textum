@@ -1,0 +1,599 @@
+///usr/bin/env gorun "$0" "$@" ; exit $?
+
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+const version = "ot-example 1.0.0 (go/gorun)"
+
+const usage = `ot-example - A minimal task manager demonstrating OT conventions.
+
+Usage:
+  ot-example list [--json] [-o FILE]
+  ot-example add <title> [-p PRIORITY]
+  ot-example done <id>
+  ot-example tui
+  ot-example --version
+  ot-example --help
+  ot-example --full-help
+
+Commands:
+  list          List all tasks
+  add <title>   Add a new task
+  done <id>     Mark a task as done
+  tui           Launch interactive TUI
+
+Options:
+  -h, --help       Show this help message and exit.
+  --full-help      Show complete markdown documentation and exit.
+  --version        Show version information and exit.
+  --json           Output in JSON format.
+  -o FILE          Write output to FILE instead of stdout.
+  -p PRIORITY      Set task priority (low, medium, high) [default: medium].
+`
+
+const fullHelp = `# ot-example
+
+A minimal task manager that demonstrates Optimus Textum (OT) CLI conventions.
+
+## Usage
+
+` + "```" + `
+ot-example list [--json] [-o FILE]
+ot-example add <title> [-p PRIORITY]
+ot-example done <id>
+ot-example tui
+ot-example --version
+ot-example --help
+ot-example --full-help
+` + "```" + `
+
+## Description
+
+` + "`ot-example`" + ` is a reference implementation of the Optimus Textum (OT) CLI
+standard, written as a single-file Go program using the gorun runner. It
+implements a trivial task manager to demonstrate how an OT-compliant tool
+should behave.
+
+Tasks are stored as JSON in ` + "`~/.ot-example/tasks.json`" + `. Each task has an
+auto-incrementing integer ID, a title, a priority (low/medium/high), a
+status (pending/done), and a creation timestamp.
+
+This tool is intentionally simple. Its purpose is to show the required and
+recommended OT conventions — ` + "`--version`" + `, ` + "`--help`" + `, ` + "`--full-help`" + `, ` + "`tui`" + `,
+structured output, proper exit codes, and POSIX-style subcommands — in a
+single, readable Go file that can be run directly via gorun.
+
+## Commands
+
+| Command | Description |
+|---------|-------------|
+| ` + "`list`" + `  | List all tasks. Supports ` + "`--json`" + ` for structured output and ` + "`-o FILE`" + ` to write to a file. |
+| ` + "`add`" + `   | Add a new task with the given title. Use ` + "`-p`" + ` to set priority. |
+| ` + "`done`" + `  | Mark the task with the given ID as done. |
+| ` + "`tui`" + `   | Launch an interactive text-based menu for managing tasks. |
+
+## Options
+
+| Option | Description |
+|--------|-------------|
+| ` + "`-h, --help`" + ` | Show concise usage information and exit. |
+| ` + "`--full-help`" + ` | Show this complete markdown documentation and exit. |
+| ` + "`--version`" + ` | Print version string and exit. |
+| ` + "`--json`" + ` | (list) Output tasks as a JSON array. |
+| ` + "`-o FILE`" + ` | (list) Write output to FILE instead of stdout. |
+| ` + "`-p PRIORITY`" + ` | (add) Set task priority: ` + "`low`" + `, ` + "`medium`" + `, or ` + "`high`" + `. Default: ` + "`medium`" + `. |
+
+## Examples
+
+Add a task with default priority:
+
+` + "```" + `
+$ ot-example add "Buy groceries"
+Added task 1: Buy groceries [medium]
+` + "```" + `
+
+Add a high-priority task:
+
+` + "```" + `
+$ ot-example add "Fix production bug" -p high
+Added task 2: Fix production bug [high]
+` + "```" + `
+
+List tasks in human-readable format:
+
+` + "```" + `
+$ ot-example list
+  ID  Title               Priority  Status
+----  -----               --------  ------
+   1  Buy groceries       medium    pending
+   2  Fix production bug  high      pending
+` + "```" + `
+
+List tasks as JSON:
+
+` + "```" + `
+$ ot-example list --json
+[
+  {
+    "id": 1,
+    "title": "Buy groceries",
+    "priority": "medium",
+    "status": "pending",
+    "created": "2025-01-15T10:30:00Z"
+  }
+]
+` + "```" + `
+
+Write task list to a file:
+
+` + "```" + `
+$ ot-example list -o tasks.txt
+` + "```" + `
+
+Mark a task as done:
+
+` + "```" + `
+$ ot-example done 1
+Task 1 marked as done.
+` + "```" + `
+
+Launch the interactive TUI:
+
+` + "```" + `
+$ ot-example tui
+` + "```" + `
+
+## Environment Variables
+
+| Variable | Description |
+|----------|-------------|
+| ` + "`OT_EXAMPLE_STORE`" + ` | Override the default task store path (` + "`~/.ot-example/tasks.json`" + `). |
+
+## Exit Codes
+
+| Code | Meaning |
+|------|---------|
+| ` + "`0`" + `  | Success. |
+| ` + "`1`" + `  | General error (invalid input, task not found, I/O failure). |
+| ` + "`2`" + `  | Usage error (invalid arguments or flags). |
+`
+
+// ---------------------------------------------------------------------------
+// Task model and store
+// ---------------------------------------------------------------------------
+
+// Task represents a single to-do item.
+type Task struct {
+	ID       int    `json:"id"`
+	Title    string `json:"title"`
+	Priority string `json:"priority"`
+	Status   string `json:"status"`
+	Created  string `json:"created"`
+}
+
+// storePath returns the path to the task store file, respecting
+// the OT_EXAMPLE_STORE environment variable.
+func storePath() string {
+	if override := os.Getenv("OT_EXAMPLE_STORE"); override != "" {
+		return override
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = "."
+	}
+	return filepath.Join(home, ".ot-example", "tasks.json")
+}
+
+// loadTasks reads tasks from the JSON store. Returns an empty slice if the
+// file does not exist.
+func loadTasks() []Task {
+	path := storePath()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []Task{}
+		}
+		fmt.Fprintf(os.Stderr, "error: failed to read task store: %v\n", err)
+		os.Exit(1)
+	}
+	var tasks []Task
+	if err := json.Unmarshal(data, &tasks); err != nil {
+		fmt.Fprintf(os.Stderr, "error: corrupt task store: %v\n", err)
+		os.Exit(1)
+	}
+	return tasks
+}
+
+// saveTasks persists tasks to the JSON store.
+func saveTasks(tasks []Task) {
+	path := storePath()
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "error: cannot create directory %s: %v\n", dir, err)
+		os.Exit(1)
+	}
+	data, err := json.MarshalIndent(tasks, "", "  ")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: failed to serialize tasks: %v\n", err)
+		os.Exit(1)
+	}
+	data = append(data, '\n')
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "error: failed to write task store: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// nextID returns the next available task ID.
+func nextID(tasks []Task) int {
+	maxID := 0
+	for _, t := range tasks {
+		if t.ID > maxID {
+			maxID = t.ID
+		}
+	}
+	return maxID + 1
+}
+
+// ---------------------------------------------------------------------------
+// Subcommands
+// ---------------------------------------------------------------------------
+
+// cmdList lists all tasks.
+func cmdList(jsonOutput bool, outFile string) {
+	tasks := loadTasks()
+
+	var output string
+	if jsonOutput {
+		data, _ := json.MarshalIndent(tasks, "", "  ")
+		output = string(data)
+	} else if len(tasks) == 0 {
+		output = "No tasks."
+	} else {
+		// Determine column widths.
+		idWidth := 2
+		titleWidth := 5
+		for _, t := range tasks {
+			if w := len(strconv.Itoa(t.ID)); w > idWidth {
+				idWidth = w
+			}
+			if w := len(t.Title); w > titleWidth {
+				titleWidth = w
+			}
+		}
+
+		lines := []string{
+			fmt.Sprintf("%*s  %-*s  %-8s  %s", idWidth, "ID", titleWidth, "Title", "Priority", "Status"),
+			fmt.Sprintf("%s  %s  %s  %s",
+				strings.Repeat("-", idWidth),
+				strings.Repeat("-", titleWidth),
+				"--------",
+				"------"),
+		}
+		for _, t := range tasks {
+			lines = append(lines, fmt.Sprintf("%*d  %-*s  %-8s  %s",
+				idWidth, t.ID, titleWidth, t.Title, t.Priority, t.Status))
+		}
+		output = strings.Join(lines, "\n")
+	}
+
+	if outFile != "" {
+		if err := os.WriteFile(outFile, []byte(output+"\n"), 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "error: cannot write to %s: %v\n", outFile, err)
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "Output written to %s\n", outFile)
+	} else {
+		fmt.Println(output)
+	}
+}
+
+// cmdAdd adds a new task.
+func cmdAdd(title string, priority string) {
+	if priority != "low" && priority != "medium" && priority != "high" {
+		fmt.Fprintf(os.Stderr, "error: invalid priority '%s'. Choose low, medium, or high.\n", priority)
+		os.Exit(2)
+	}
+
+	tasks := loadTasks()
+	id := nextID(tasks)
+	task := Task{
+		ID:       id,
+		Title:    title,
+		Priority: priority,
+		Status:   "pending",
+		Created:  time.Now().UTC().Format(time.RFC3339),
+	}
+	tasks = append(tasks, task)
+	saveTasks(tasks)
+	fmt.Printf("Added task %d: %s [%s]\n", id, title, priority)
+}
+
+// cmdDone marks a task as done.
+func cmdDone(idStr string) {
+	id, err := strconv.Atoi(idStr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: '%s' is not a valid task ID.\n", idStr)
+		os.Exit(2)
+	}
+
+	tasks := loadTasks()
+	for i, t := range tasks {
+		if t.ID == id {
+			if t.Status == "done" {
+				fmt.Fprintf(os.Stderr, "Task %d is already done.\n", id)
+				os.Exit(1)
+			}
+			tasks[i].Status = "done"
+			saveTasks(tasks)
+			fmt.Printf("Task %d marked as done.\n", id)
+			return
+		}
+	}
+
+	fmt.Fprintf(os.Stderr, "error: task %d not found.\n", id)
+	os.Exit(1)
+}
+
+// cmdTui launches an interactive text-based UI.
+func cmdTui() {
+	scanner := bufio.NewScanner(os.Stdin)
+
+	fmt.Println("ot-example TUI")
+	fmt.Println("========================================")
+
+	for {
+		fmt.Println()
+		fmt.Println("  [1] List tasks")
+		fmt.Println("  [2] Add task")
+		fmt.Println("  [3] Mark task done")
+		fmt.Println("  [q] Quit")
+		fmt.Println()
+		fmt.Print("Choose> ")
+
+		if !scanner.Scan() {
+			fmt.Println()
+			break
+		}
+		choice := strings.TrimSpace(strings.ToLower(scanner.Text()))
+
+		switch choice {
+		case "1":
+			fmt.Println()
+			tasks := loadTasks()
+			if len(tasks) == 0 {
+				fmt.Println("  No tasks.")
+			} else {
+				for _, t := range tasks {
+					marker := " "
+					if t.Status == "done" {
+						marker = "x"
+					}
+					fmt.Printf("  [%s] %3d. %s (%s)\n", marker, t.ID, t.Title, t.Priority)
+				}
+			}
+
+		case "2":
+			fmt.Print("  Title: ")
+			if !scanner.Scan() {
+				fmt.Println()
+				continue
+			}
+			title := strings.TrimSpace(scanner.Text())
+			if title == "" {
+				fmt.Println("  Cancelled (empty title).")
+				continue
+			}
+
+			fmt.Print("  Priority (low/medium/high) [medium]: ")
+			if !scanner.Scan() {
+				fmt.Println()
+				continue
+			}
+			priority := strings.TrimSpace(strings.ToLower(scanner.Text()))
+			if priority == "" {
+				priority = "medium"
+			}
+			if priority != "low" && priority != "medium" && priority != "high" {
+				fmt.Printf("  Invalid priority '%s'.\n", priority)
+				continue
+			}
+
+			tasks := loadTasks()
+			id := nextID(tasks)
+			task := Task{
+				ID:       id,
+				Title:    title,
+				Priority: priority,
+				Status:   "pending",
+				Created:  time.Now().UTC().Format(time.RFC3339),
+			}
+			tasks = append(tasks, task)
+			saveTasks(tasks)
+			fmt.Printf("  Added task %d: %s [%s]\n", id, title, priority)
+
+		case "3":
+			fmt.Print("  Task ID: ")
+			if !scanner.Scan() {
+				fmt.Println()
+				continue
+			}
+			raw := strings.TrimSpace(scanner.Text())
+			id, err := strconv.Atoi(raw)
+			if err != nil {
+				fmt.Printf("  '%s' is not a valid ID.\n", raw)
+				continue
+			}
+
+			tasks := loadTasks()
+			found := false
+			for i, t := range tasks {
+				if t.ID == id {
+					found = true
+					if t.Status == "done" {
+						fmt.Printf("  Task %d is already done.\n", id)
+					} else {
+						tasks[i].Status = "done"
+						saveTasks(tasks)
+						fmt.Printf("  Task %d marked as done.\n", id)
+					}
+					break
+				}
+			}
+			if !found {
+				fmt.Printf("  Task %d not found.\n", id)
+			}
+
+		case "q":
+			fmt.Println("Goodbye.")
+			return
+
+		default:
+			fmt.Println("  Invalid choice.")
+		}
+	}
+
+	fmt.Println("Goodbye.")
+}
+
+// ---------------------------------------------------------------------------
+// Argument parser
+// ---------------------------------------------------------------------------
+
+// parseArgs implements a hand-rolled argument parser matching docopt patterns.
+// This avoids external dependencies so the file remains fully self-contained.
+func parseArgs(args []string) {
+	if len(args) == 0 {
+		fmt.Print(usage)
+		os.Exit(2)
+	}
+
+	// Check for top-level flags first (can appear anywhere).
+	for _, a := range args {
+		switch a {
+		case "--version":
+			fmt.Println(version)
+			os.Exit(0)
+		case "--full-help":
+			fmt.Print(fullHelp)
+			os.Exit(0)
+		case "--help", "-h":
+			fmt.Print(usage)
+			os.Exit(0)
+		}
+	}
+
+	// Subcommand dispatch.
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "list":
+		parseList(rest)
+	case "add":
+		parseAdd(rest)
+	case "done":
+		parseDone(rest)
+	case "tui":
+		cmdTui()
+	default:
+		fmt.Fprintf(os.Stderr, "error: unknown command '%s'.\n", sub)
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+}
+
+// parseList parses arguments for the list subcommand.
+func parseList(args []string) {
+	jsonOutput := false
+	outFile := ""
+
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--json":
+			jsonOutput = true
+		case "-o":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "error: -o requires a FILE argument.")
+				os.Exit(2)
+			}
+			i++
+			outFile = args[i]
+		default:
+			fmt.Fprintf(os.Stderr, "error: unexpected argument '%s' for list.\n", args[i])
+			os.Exit(2)
+		}
+	}
+
+	cmdList(jsonOutput, outFile)
+}
+
+// parseAdd parses arguments for the add subcommand.
+func parseAdd(args []string) {
+	priority := "medium"
+	title := ""
+
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-p":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "error: -p requires a PRIORITY argument.")
+				os.Exit(2)
+			}
+			i++
+			priority = args[i]
+		default:
+			if strings.HasPrefix(args[i], "-") {
+				fmt.Fprintf(os.Stderr, "error: unknown option '%s' for add.\n", args[i])
+				os.Exit(2)
+			}
+			if title != "" {
+				fmt.Fprintln(os.Stderr, "error: add takes exactly one <title> argument.")
+				os.Exit(2)
+			}
+			title = args[i]
+		}
+	}
+
+	if title == "" {
+		fmt.Fprintln(os.Stderr, "error: add requires a <title> argument.")
+		os.Exit(2)
+	}
+
+	cmdAdd(title, priority)
+}
+
+// parseDone parses arguments for the done subcommand.
+func parseDone(args []string) {
+	if len(args) != 1 {
+		fmt.Fprintln(os.Stderr, "error: done requires exactly one <id> argument.")
+		os.Exit(2)
+	}
+	if strings.HasPrefix(args[0], "-") {
+		fmt.Fprintf(os.Stderr, "error: unexpected option '%s' for done.\n", args[0])
+		os.Exit(2)
+	}
+	cmdDone(args[0])
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+func main() {
+	parseArgs(os.Args[1:])
+}

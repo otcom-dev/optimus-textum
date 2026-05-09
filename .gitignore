@@ -1,0 +1,13 @@
+# Build artifacts
+reference/rust/target/
+reference/typescript/node_modules/
+reference/python/.venv/
+
+# OS files
+.DS_Store
+
+# Editor files
+*.swp
+*.swo
+*~
+/.idea/

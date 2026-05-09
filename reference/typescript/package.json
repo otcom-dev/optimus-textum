@@ -1,0 +1,20 @@
+{
+  "name": "ot-example-typescript",
+  "version": "1.0.0",
+  "description": "OT reference implementation in TypeScript",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "tsx ot-example.ts",
+    "ot-example": "tsx ot-example.ts"
+  },
+  "dependencies": {
+    "docopt": "^0.6.2"
+  },
+  "devDependencies": {
+    "@types/docopt": "^0.6.36",
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  }
+}

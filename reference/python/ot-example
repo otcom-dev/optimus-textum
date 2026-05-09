@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""ot-example - A minimal task manager demonstrating OT (Optimus Textum) conventions.
+
+Usage:
+  ot-example list [--json] [-o FILE]
+  ot-example add <title> [-p PRIORITY]
+  ot-example done <id>
+  ot-example tui
+  ot-example --version
+  ot-example --help
+  ot-example --full-help
+
+Commands:
+  list          List all tasks
+  add           Add a new task
+  done          Mark a task as done
+  tui           Launch interactive TUI
+
+Options:
+  -h --help       Show this help message and exit.
+  --full-help     Show complete markdown documentation and exit.
+  --version       Show version and exit.
+  --json          Output in JSON format.
+  -o FILE         Write output to FILE instead of stdout.
+  -p PRIORITY     Set task priority (low, medium, high) [default: medium].
+"""
+
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from docopt import docopt
+
+VERSION = "ot-example 1.0.0 (python)"
+STORE_DIR = Path.home() / ".ot-example"
+STORE_FILE = STORE_DIR / "tasks.json"
+
+FULL_HELP = r"""# ot-example
+
+A minimal task manager demonstrating Optimus Textum (OT) CLI conventions.
+
+## Usage
+
+```
+ot-example list [--json] [-o FILE]
+ot-example add <title> [-p PRIORITY]
+ot-example done <id>
+ot-example tui
+ot-example --version
+ot-example --help
+ot-example --full-help
+```
+
+## Description
+
+`ot-example` is a reference implementation of the Optimus Textum (OT) CLI
+standard, written in Python. It implements a trivial task manager to
+demonstrate how an OT-compliant tool should behave.
+
+Tasks are stored as JSON in `~/.ot-example/tasks.json`. Each task has an
+auto-incrementing integer ID, a title, a priority (low/medium/high), a
+status (pending/done), and a creation timestamp.
+
+This tool is intentionally simple. Its purpose is to show the required and
+recommended OT conventions — `--version`, `--help`, `--full-help`, `tui`,
+structured output, proper exit codes, and POSIX-style subcommands — in a
+single, readable Python script.
+
+## Commands
+
+| Command | Description |
+|---------|-------------|
+| `list`  | List all tasks. Supports `--json` for structured output and `-o FILE` to write to a file. |
+| `add`   | Add a new task with the given title. Use `-p` to set priority. |
+| `done`  | Mark the task with the given ID as done. |
+| `tui`   | Launch an interactive text-based menu for managing tasks. |
+
+## Options
+
+| Option | Description |
+|--------|-------------|
+| `-h`, `--help` | Show concise usage information and exit. |
+| `--full-help` | Show this complete markdown documentation and exit. |
+| `--version` | Print version string and exit. |
+| `--json` | (list) Output tasks as a JSON array. |
+| `-o FILE` | (list) Write output to FILE instead of stdout. |
+| `-p PRIORITY` | (add) Set task priority: `low`, `medium`, or `high`. Default: `medium`. |
+
+## Examples
+
+Add a task with default priority:
+
+```
+$ ot-example add "Buy groceries"
+Added task 1: Buy groceries [medium]
+```
+
+Add a high-priority task:
+
+```
+$ ot-example add "Fix production bug" -p high
+Added task 2: Fix production bug [high]
+```
+
+List tasks in human-readable format:
+
+```
+$ ot-example list
+  ID  Title               Priority  Status
+   1  Buy groceries       medium    pending
+   2  Fix production bug  high      pending
+```
+
+List tasks as JSON:
+
+```
+$ ot-example list --json
+[{"id": 1, "title": "Buy groceries", "priority": "medium", "status": "pending", "created": "2025-01-15T10:30:00Z"}, ...]
+```
+
+Write task list to a file:
+
+```
+$ ot-example list -o tasks.txt
+```
+
+Mark a task as done:
+
+```
+$ ot-example done 1
+Task 1 marked as done.
+```
+
+Launch the interactive TUI:
+
+```
+$ ot-example tui
+```
+
+## Environment Variables
+
+| Variable | Description |
+|----------|-------------|
+| `OT_EXAMPLE_STORE` | Override the default task store path (`~/.ot-example/tasks.json`). |
+
+## Exit Codes
+
+| Code | Meaning |
+|------|---------|
+| `0`  | Success. |
+| `1`  | General error (invalid input, task not found, etc.). |
+| `2`  | Usage error (invalid arguments or flags). |
+"""
+
+
+# ---------------------------------------------------------------------------
+# Task store
+# ---------------------------------------------------------------------------
+
+def _store_path() -> Path:
+    """Return the path to the task store, respecting OT_EXAMPLE_STORE."""
+    override = os.environ.get("OT_EXAMPLE_STORE")
+    if override:
+        return Path(override)
+    return STORE_FILE
+
+
+def _load_tasks() -> list[dict]:
+    """Load tasks from the JSON store. Returns an empty list if the file
+    does not exist."""
+    path = _store_path()
+    if not path.exists():
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError) as exc:
+        print(f"error: failed to read task store: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _save_tasks(tasks: list[dict]) -> None:
+    """Persist tasks to the JSON store."""
+    path = _store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(tasks, f, indent=2)
+            f.write("\n")
+    except OSError as exc:
+        print(f"error: failed to write task store: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _next_id(tasks: list[dict]) -> int:
+    """Return the next available task ID."""
+    if not tasks:
+        return 1
+    return max(t["id"] for t in tasks) + 1
+
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+def cmd_list(args: dict) -> None:
+    """List all tasks."""
+    tasks = _load_tasks()
+
+    if args["--json"]:
+        output = json.dumps(tasks, indent=2)
+    else:
+        if not tasks:
+            output = "No tasks."
+        else:
+            lines = [f"{'ID':>4}  {'Title':<30}  {'Priority':<8}  {'Status':<8}"]
+            lines.append(f"{'----':>4}  {'-----':<30}  {'--------':<8}  {'------':<8}")
+            for t in tasks:
+                lines.append(
+                    f"{t['id']:>4}  {t['title']:<30}  {t['priority']:<8}  {t['status']:<8}"
+                )
+            output = "\n".join(lines)
+
+    if args["-o"]:
+        try:
+            with open(args["-o"], "w", encoding="utf-8") as f:
+                f.write(output + "\n")
+            print(f"Output written to {args['-o']}", file=sys.stderr)
+        except OSError as exc:
+            print(f"error: cannot write to {args['-o']}: {exc}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        print(output)
+
+
+def cmd_add(args: dict) -> None:
+    """Add a new task."""
+    title = args["<title>"]
+    priority = args["-p"] or "medium"
+
+    if priority not in ("low", "medium", "high"):
+        print(f"error: invalid priority '{priority}'. Choose low, medium, or high.", file=sys.stderr)
+        sys.exit(2)
+
+    tasks = _load_tasks()
+    new_id = _next_id(tasks)
+    task = {
+        "id": new_id,
+        "title": title,
+        "priority": priority,
+        "status": "pending",
+        "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    tasks.append(task)
+    _save_tasks(tasks)
+    print(f"Added task {new_id}: {title} [{priority}]")
+
+
+def cmd_done(args: dict) -> None:
+    """Mark a task as done."""
+    try:
+        task_id = int(args["<id>"])
+    except ValueError:
+        print(f"error: '{args['<id>']}' is not a valid task ID.", file=sys.stderr)
+        sys.exit(2)
+
+    tasks = _load_tasks()
+    for task in tasks:
+        if task["id"] == task_id:
+            if task["status"] == "done":
+                print(f"Task {task_id} is already done.", file=sys.stderr)
+                sys.exit(1)
+            task["status"] = "done"
+            _save_tasks(tasks)
+            print(f"Task {task_id} marked as done.")
+            return
+
+    print(f"error: task {task_id} not found.", file=sys.stderr)
+    sys.exit(1)
+
+
+def cmd_tui() -> None:
+    """Launch an interactive text-based UI."""
+    print("ot-example TUI")
+    print("=" * 40)
+
+    while True:
+        print()
+        print("  [1] List tasks")
+        print("  [2] Add task")
+        print("  [3] Mark task done")
+        print("  [q] Quit")
+        print()
+
+        try:
+            choice = input("Choose> ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+
+        if choice == "1":
+            tasks = _load_tasks()
+            print()
+            if not tasks:
+                print("  No tasks.")
+            else:
+                for t in tasks:
+                    marker = "x" if t["status"] == "done" else " "
+                    print(f"  [{marker}] {t['id']:>3}. {t['title']} ({t['priority']})")
+
+        elif choice == "2":
+            try:
+                title = input("  Title: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                continue
+            if not title:
+                print("  Cancelled (empty title).")
+                continue
+
+            try:
+                priority = input("  Priority (low/medium/high) [medium]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                continue
+            if not priority:
+                priority = "medium"
+            if priority not in ("low", "medium", "high"):
+                print(f"  Invalid priority '{priority}'.")
+                continue
+
+            tasks = _load_tasks()
+            new_id = _next_id(tasks)
+            task = {
+                "id": new_id,
+                "title": title,
+                "priority": priority,
+                "status": "pending",
+                "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            tasks.append(task)
+            _save_tasks(tasks)
+            print(f"  Added task {new_id}: {title} [{priority}]")
+
+        elif choice == "3":
+            try:
+                raw = input("  Task ID: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                continue
+            try:
+                task_id = int(raw)
+            except ValueError:
+                print(f"  '{raw}' is not a valid ID.")
+                continue
+
+            tasks = _load_tasks()
+            found = False
+            for task in tasks:
+                if task["id"] == task_id:
+                    found = True
+                    if task["status"] == "done":
+                        print(f"  Task {task_id} is already done.")
+                    else:
+                        task["status"] = "done"
+                        _save_tasks(tasks)
+                        print(f"  Task {task_id} marked as done.")
+                    break
+            if not found:
+                print(f"  Task {task_id} not found.")
+
+        elif choice == "q":
+            break
+        else:
+            print("  Invalid choice.")
+
+    print("Goodbye.")
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    # Handle --full-help before docopt parses args, because --full-help is
+    # not a standard docopt flag and we want to print raw markdown.
+    if "--full-help" in sys.argv[1:]:
+        print(FULL_HELP.strip())
+        sys.exit(0)
+
+    args = docopt(__doc__, version=VERSION)
+
+    if args["list"]:
+        cmd_list(args)
+    elif args["add"]:
+        cmd_add(args)
+    elif args["done"]:
+        cmd_done(args)
+    elif args["tui"]:
+        cmd_tui()
+
+
+if __name__ == "__main__":
+    main()

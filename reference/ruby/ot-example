@@ -1,0 +1,363 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "bundler/setup"
+require "docopt"
+require "json"
+require "fileutils"
+
+VERSION = "1.0.0"
+PROGRAM = "ot-example"
+STORE_DIR = File.join(Dir.home, ".ot-example")
+STORE_FILE = File.join(STORE_DIR, "tasks.json")
+
+# ---------------------------------------------------------------------------
+# Docopt usage string (drives --help and argument parsing)
+# ---------------------------------------------------------------------------
+DOC = <<~DOCOPT
+  #{PROGRAM} - A minimal task manager demonstrating OT conventions.
+
+  Usage:
+    #{PROGRAM} list [--json] [-o FILE]
+    #{PROGRAM} add <title> [-p PRIORITY]
+    #{PROGRAM} done <id>
+    #{PROGRAM} tui
+    #{PROGRAM} --version
+    #{PROGRAM} --help
+    #{PROGRAM} --full-help
+
+  Options:
+    -h --help        Show this help message and exit.
+    --full-help      Show complete markdown documentation and exit.
+    --version        Show version information and exit.
+    --json           Output in JSON format.
+    -o FILE          Write output to FILE instead of stdout.
+    -p PRIORITY      Task priority: low, medium, high [default: medium].
+DOCOPT
+
+# ---------------------------------------------------------------------------
+# Full markdown documentation (--full-help)
+# ---------------------------------------------------------------------------
+FULL_HELP = <<~'MARKDOWN'
+  # ot-example
+
+  A minimal task manager that demonstrates Optimus Textum (OT) CLI conventions.
+
+  ## Usage
+
+  ```
+  ot-example list [--json] [-o FILE]
+  ot-example add <title> [-p PRIORITY]
+  ot-example done <id>
+  ot-example tui
+  ot-example --version
+  ot-example --help
+  ot-example --full-help
+  ```
+
+  ## Description
+
+  `ot-example` is a reference implementation of the Optimus Textum standard
+  written in Ruby. It manages a simple task list stored as JSON on disk,
+  showcasing every required and recommended OT convention:
+
+  - `--version` for version output
+  - `--help` for CLI usage
+  - `--full-help` for complete markdown documentation (this document)
+  - Subcommands with POSIX-style flags
+  - `--json` for structured output
+  - `-o FILE` to redirect output to a file
+  - `tui` for an interactive text-based interface
+  - Proper exit codes and stderr diagnostics
+
+  Tasks are persisted in `~/.ot-example/tasks.json`.
+
+  ## Commands
+
+  | Command | Description |
+  |---------|-------------|
+  | `list`  | List all tasks. Supports `--json` for JSON output and `-o FILE` to write to a file. |
+  | `add`   | Add a new task. Requires a `<title>`. Accepts `-p PRIORITY` (low, medium, high). |
+  | `done`  | Mark a task as done by its `<id>`. |
+  | `tui`   | Launch an interactive text-based user interface. |
+
+  ## Options
+
+  | Option | Description |
+  |--------|-------------|
+  | `--help` | Print CLI usage and exit. |
+  | `--full-help` | Print complete markdown documentation and exit. |
+  | `--version` | Print version string and exit. |
+  | `--json` | Output in JSON format (used with `list`). |
+  | `-o FILE` | Write output to FILE instead of stdout (used with `list`). |
+  | `-p PRIORITY` | Set task priority: `low`, `medium`, or `high` (default: `medium`). |
+
+  ## Examples
+
+  Add a task with high priority:
+
+  ```
+  ot-example add "Write documentation" -p high
+  ```
+
+  List all tasks:
+
+  ```
+  ot-example list
+  ```
+
+  List tasks as JSON and save to a file:
+
+  ```
+  ot-example list --json -o tasks.json
+  ```
+
+  Mark task 1 as done:
+
+  ```
+  ot-example done 1
+  ```
+
+  Launch the interactive TUI:
+
+  ```
+  ot-example tui
+  ```
+
+  ## Environment Variables
+
+  | Variable | Description |
+  |----------|-------------|
+  | `OT_EXAMPLE_HOME` | Override the default storage directory (`~/.ot-example`). |
+
+  ## Exit Codes
+
+  | Code | Meaning |
+  |------|---------|
+  | `0`  | Success. |
+  | `1`  | General error (invalid input, task not found, etc.). |
+  | `2`  | Usage error (invalid arguments or flags). |
+MARKDOWN
+
+# ---------------------------------------------------------------------------
+# Task store helpers
+# ---------------------------------------------------------------------------
+def store_dir
+  ENV.fetch("OT_EXAMPLE_HOME", STORE_DIR)
+end
+
+def store_file
+  File.join(store_dir, "tasks.json")
+end
+
+def load_tasks
+  return [] unless File.exist?(store_file)
+
+  data = File.read(store_file)
+  return [] if data.strip.empty?
+
+  JSON.parse(data, symbolize_names: false)
+rescue JSON::ParserError
+  warn "#{PROGRAM}: error: corrupted task store at #{store_file}"
+  exit 1
+end
+
+def save_tasks(tasks)
+  FileUtils.mkdir_p(store_dir)
+  File.write(store_file, JSON.pretty_generate(tasks) + "\n")
+end
+
+def next_id(tasks)
+  return 1 if tasks.empty?
+
+  tasks.map { |t| t["id"] }.max + 1
+end
+
+# ---------------------------------------------------------------------------
+# Output helper — writes to file when -o is given, otherwise stdout
+# ---------------------------------------------------------------------------
+def emit(text, file: nil)
+  if file
+    File.write(file, text)
+    warn "#{PROGRAM}: output written to #{file}"
+  else
+    puts text
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Command implementations
+# ---------------------------------------------------------------------------
+def cmd_list(args)
+  tasks = load_tasks
+  output_file = args["-o"]
+
+  if args["--json"]
+    emit(JSON.pretty_generate(tasks), file: output_file)
+  else
+    if tasks.empty?
+      emit("No tasks.", file: output_file)
+    else
+      lines = tasks.map do |t|
+        status = t["done"] ? "x" : " "
+        "[#{status}] #{t['id']}. #{t['title']} (#{t['priority']})"
+      end
+      emit(lines.join("\n"), file: output_file)
+    end
+  end
+end
+
+def cmd_add(args)
+  tasks = load_tasks
+  title = args["<title>"]
+  priority = args["-p"] || "medium"
+
+  unless %w[low medium high].include?(priority)
+    warn "#{PROGRAM}: error: invalid priority '#{priority}'. Choose low, medium, or high."
+    exit 1
+  end
+
+  task = {
+    "id" => next_id(tasks),
+    "title" => title,
+    "priority" => priority,
+    "done" => false
+  }
+
+  tasks << task
+  save_tasks(tasks)
+  puts "Added task #{task['id']}: #{task['title']} (#{task['priority']})"
+end
+
+def cmd_done(args)
+  tasks = load_tasks
+  id = args["<id>"].to_i
+
+  task = tasks.find { |t| t["id"] == id }
+  unless task
+    warn "#{PROGRAM}: error: task #{id} not found."
+    exit 1
+  end
+
+  if task["done"]
+    warn "#{PROGRAM}: task #{id} is already done."
+    exit 0
+  end
+
+  task["done"] = true
+  save_tasks(tasks)
+  puts "Marked task #{id} as done: #{task['title']}"
+end
+
+# ---------------------------------------------------------------------------
+# TUI — simple interactive loop reading from stdin
+# ---------------------------------------------------------------------------
+def cmd_tui
+  puts "#{PROGRAM} interactive mode"
+  puts "Type 'help' for available commands, 'quit' to exit."
+  puts
+
+  loop do
+    print "ot> "
+    $stdout.flush
+    line = $stdin.gets
+    break if line.nil? # EOF
+
+    input = line.strip
+    next if input.empty?
+
+    case input
+    when "help"
+      puts <<~MENU
+        Available commands:
+          list          List all tasks
+          add <title>   Add a task (default priority: medium)
+          done <id>     Mark a task as done
+          help          Show this menu
+          quit          Exit the TUI
+      MENU
+    when "list"
+      tasks = load_tasks
+      if tasks.empty?
+        puts "No tasks."
+      else
+        tasks.each do |t|
+          status = t["done"] ? "x" : " "
+          puts "[#{status}] #{t['id']}. #{t['title']} (#{t['priority']})"
+        end
+      end
+    when /\Aadd\s+(.+)/
+      title = Regexp.last_match(1).strip
+      tasks = load_tasks
+      task = {
+        "id" => next_id(tasks),
+        "title" => title,
+        "priority" => "medium",
+        "done" => false
+      }
+      tasks << task
+      save_tasks(tasks)
+      puts "Added task #{task['id']}: #{task['title']} (#{task['priority']})"
+    when /\Adone\s+(\d+)/
+      id = Regexp.last_match(1).to_i
+      tasks = load_tasks
+      task = tasks.find { |t| t["id"] == id }
+      if task.nil?
+        puts "Task #{id} not found."
+      elsif task["done"]
+        puts "Task #{id} is already done."
+      else
+        task["done"] = true
+        save_tasks(tasks)
+        puts "Marked task #{id} as done: #{task['title']}"
+      end
+    when "quit", "exit"
+      puts "Goodbye."
+      break
+    else
+      puts "Unknown command: #{input}. Type 'help' for available commands."
+    end
+    puts
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Main — parse arguments and dispatch
+# ---------------------------------------------------------------------------
+def main
+  # Handle --full-help before docopt to avoid it being treated as unknown flag
+  if ARGV.include?("--full-help")
+    puts FULL_HELP
+    exit 0
+  end
+
+  # Handle --version before docopt so we control the exact output format
+  if ARGV.include?("--version")
+    puts "#{PROGRAM} #{VERSION} (ruby)"
+    exit 0
+  end
+
+  begin
+    args = Docopt.docopt(DOC, version: "#{PROGRAM} #{VERSION} (ruby)")
+  rescue Docopt::Exit => e
+    # Docopt raises Exit for --help (full doc) and parse errors (Usage: only).
+    # When the message starts with "Usage:" it is a parse error; otherwise --help.
+    puts e.message
+    exit(e.message.strip.start_with?("Usage:") ? 2 : 0)
+  end
+
+  if args["list"]
+    cmd_list(args)
+  elsif args["add"]
+    cmd_add(args)
+  elsif args["done"]
+    cmd_done(args)
+  elsif args["tui"]
+    cmd_tui
+  else
+    puts DOC
+    exit 2
+  end
+end
+
+main
