@@ -2,6 +2,11 @@
 reference/rust/target/
 reference/typescript/node_modules/
 reference/python/.venv/
+reference/python/__pycache__/
+reference/golang/ot-example
+reference/ruby/Gemfile.lock
+reference/ruby/.bundle/
+reference/ruby/vendor/
 
 # OS files
 .DS_Store
